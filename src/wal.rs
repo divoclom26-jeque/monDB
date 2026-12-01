@@ -1,16 +1,17 @@
 //! Group-Commit Write-Ahead Log (WAL) with per-frame CRC32C checksums and TTL preservation.
 //!
 //! Frame binary layout:
-//!   magic         (4B): "LWAL"
-//!   lsn           (8B): monotonic Log Sequence Number
-//!   tx_id         (8B): 64-bit Transaction ID / commit_ts
-//!   op            (1B): 1 = Put, 2 = Delete
-//!   expires_at_ms (8B): 0 = no TTL, else epoch millis
-//!   key_len       (2B): u16
-//!   val_len       (4B): u32
-//!   key           (key_len bytes)
-//!   val           (val_len bytes)
-//!   crc32c        (4B): CRC32C of everything from `magic` through `val`
+//!   magic           (4B): "LWAL"
+//!   lsn             (8B): monotonic Log Sequence Number
+//!   tx_id           (8B): 64-bit Transaction ID / commit_ts
+//!   op              (1B): 1 = Put, 2 = Delete
+//!   committed_at_ms (8B): commit timestamp for Point-in-Time Recovery (PITR)
+//!   expires_at_ms   (8B): 0 = no TTL, else epoch millis
+//!   key_len         (2B): u16
+//!   val_len         (4B): u32
+//!   key             (key_len bytes)
+//!   val             (val_len bytes)
+//!   crc32c          (4B): CRC32C of everything from `magic` through `val`
 
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use crate::error::{DbError, Result};
 use crate::storage::StorageBackend;
 
 const WAL_MAGIC: [u8; 4] = *b"LWAL";
-const HEADER_LEN: usize = 4 + 8 + 8 + 1 + 8 + 2 + 4; // 35 bytes
+const HEADER_LEN: usize = 4 + 8 + 8 + 1 + 8 + 8 + 2 + 4; // 43 bytes
 const TRAILER_LEN: usize = 4; // CRC32C
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,7 @@ pub struct WalRecord {
     pub lsn: u64,
     pub tx_id: u64,
     pub op: WalOp,
+    pub committed_at_ms: u64,
     pub expires_at_ms: u64,
     pub key: Vec<u8>,
     pub value: Vec<u8>,
@@ -130,6 +132,7 @@ impl GroupCommitWal {
         out.extend_from_slice(&rec.lsn.to_le_bytes());
         out.extend_from_slice(&rec.tx_id.to_le_bytes());
         out.push(rec.op as u8);
+        out.extend_from_slice(&rec.committed_at_ms.to_le_bytes());
         out.extend_from_slice(&rec.expires_at_ms.to_le_bytes());
         out.extend_from_slice(&(rec.key.len() as u16).to_le_bytes());
         out.extend_from_slice(&(rec.value.len() as u32).to_le_bytes());
@@ -140,15 +143,16 @@ impl GroupCommitWal {
         Ok(())
     }
 
-    /// Appends a batch of entries with an explicit `tx_id` (commit_ts) and issues a single `sync_wal()`.
-    /// Returns `(first_lsn, last_lsn)`.
+    /// Appends a batch of entries with explicit `tx_id` & `committed_at_ms`, issuing a single `sync_wal()`.
+    /// Returns `(first_lsn, last_lsn, encoded_frame_bytes)`.
     pub fn append_batch_with_tx(
         &mut self,
         tx_id: u64,
+        committed_at_ms: u64,
         entries: &[WalEntry],
-    ) -> Result<(u64, u64)> {
+    ) -> Result<(u64, u64, Vec<u8>)> {
         if entries.is_empty() {
-            return Ok((self.current_lsn(), self.current_lsn()));
+            return Ok((self.current_lsn(), self.current_lsn(), Vec::new()));
         }
 
         if tx_id >= self.next_tx_id {
@@ -163,6 +167,7 @@ impl GroupCommitWal {
                 lsn: self.next_lsn,
                 tx_id,
                 op: entry.op,
+                committed_at_ms,
                 expires_at_ms: entry.expires_at_ms,
                 key: entry.key.clone(),
                 value: entry.value.clone(),
@@ -176,25 +181,21 @@ impl GroupCommitWal {
         self.storage.sync_wal()?;
         self.sync_count += 1;
 
-        Ok((first_lsn, last_lsn))
+        Ok((first_lsn, last_lsn, buf))
     }
 
     /// Convenience group-commit helper allocating the next monotonic `tx_id`.
     pub fn append_batch(&mut self, entries: &[WalEntry]) -> Result<(u64, u64, u64)> {
         let tx_id = self.next_tx_id;
         self.next_tx_id += 1;
-        let (first, last) = self.append_batch_with_tx(tx_id, entries)?;
+        let (first, last, _) = self.append_batch_with_tx(tx_id, 0, entries)?;
         Ok((tx_id, first, last))
     }
 
-    /// Reads and validates all durable WAL frames from the start of the log.
-    /// Truncates any incomplete/corrupt tail left by an abrupt power cut.
-    pub fn recover_valid_records(&mut self) -> Result<(Vec<WalRecord>, usize)> {
-        let raw = self.storage.read_wal()?;
+    /// Parses valid WAL frames from an arbitrary byte slice (used both on startup recovery and PITR).
+    pub fn parse_frames(raw: &[u8]) -> Result<(Vec<WalRecord>, usize)> {
         let mut cursor = 0usize;
         let mut records = Vec::new();
-        let mut max_lsn = 0u64;
-        let mut max_tx = 0u64;
 
         while cursor < raw.len() {
             let remaining = raw.len() - cursor;
@@ -216,11 +217,14 @@ impl GroupCommitWal {
             let Some(op) = WalOp::from_byte(raw[cursor + 20]) else {
                 break;
             };
-            let expires_at_ms = u64::from_le_bytes(raw[cursor + 21..cursor + 29].try_into().unwrap());
+            let committed_at_ms =
+                u64::from_le_bytes(raw[cursor + 21..cursor + 29].try_into().unwrap());
+            let expires_at_ms =
+                u64::from_le_bytes(raw[cursor + 29..cursor + 37].try_into().unwrap());
             let key_len =
-                u16::from_le_bytes(raw[cursor + 29..cursor + 31].try_into().unwrap()) as usize;
+                u16::from_le_bytes(raw[cursor + 37..cursor + 39].try_into().unwrap()) as usize;
             let val_len =
-                u32::from_le_bytes(raw[cursor + 31..cursor + 35].try_into().unwrap()) as usize;
+                u32::from_le_bytes(raw[cursor + 39..cursor + 43].try_into().unwrap()) as usize;
 
             let frame_len = HEADER_LEN + key_len + val_len + TRAILER_LEN;
             if remaining < frame_len {
@@ -241,19 +245,34 @@ impl GroupCommitWal {
                 lsn,
                 tx_id,
                 op,
+                committed_at_ms,
                 expires_at_ms,
                 key: raw[key_start..val_start].to_vec(),
                 value: raw[val_start..payload_end].to_vec(),
             });
 
-            max_lsn = max_lsn.max(lsn);
-            max_tx = max_tx.max(tx_id);
             cursor = frame_end;
         }
 
-        let truncated_bytes = raw.len() - cursor;
+        Ok((records, cursor))
+    }
+
+    /// Reads and validates all durable WAL frames from the start of the log.
+    /// Truncates any incomplete/corrupt tail left by an abrupt power cut.
+    pub fn recover_valid_records(&mut self) -> Result<(Vec<WalRecord>, usize)> {
+        let raw = self.storage.read_wal()?;
+        let (records, valid_bytes) = Self::parse_frames(&raw)?;
+
+        let mut max_lsn = 0u64;
+        let mut max_tx = 0u64;
+        for r in &records {
+            max_lsn = max_lsn.max(r.lsn);
+            max_tx = max_tx.max(r.tx_id);
+        }
+
+        let truncated_bytes = raw.len() - valid_bytes;
         if truncated_bytes > 0 {
-            self.storage.truncate_wal(cursor as u64)?;
+            self.storage.truncate_wal(valid_bytes as u64)?;
         }
 
         if max_lsn > 0 {

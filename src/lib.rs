@@ -11,6 +11,8 @@ pub mod metrics;
 pub mod mvcc;
 pub mod page;
 pub mod pgwire;
+pub mod pitr;
+pub mod raft;
 pub mod server;
 pub mod sql;
 pub mod storage;
@@ -25,6 +27,13 @@ pub use error::{DbError, Result};
 pub use metrics::OpMetrics;
 pub use mvcc::Transaction;
 pub use pgwire::start_pgwire_server;
+pub use pitr::{
+    restore_to_point_in_time, InMemoryObjectStore, LocalObjectStore, ObjectStore, PitrShipper,
+};
+pub use raft::{
+    send_append_entries_tcp, send_request_vote_tcp, start_raft_peer_server, RaftNode, Role,
+    SimulatedRaftCluster,
+};
 pub use server::{start_http_server, ServerHandle};
 pub use sql::{QueryResult, Session};
 pub use storage::{DiskStorage, FaultConfig, SimulatedStorage, StorageBackend};

@@ -59,6 +59,7 @@ pub struct StorageEngine {
     undo: RingUndoLog,
     clock: Arc<dyn Clock>,
     ops_since_checkpoint: u64,
+    archive_wal_buf: Vec<u8>,
     metrics: OpMetrics,
     config: EngineConfig,
 }
@@ -102,6 +103,7 @@ impl StorageEngine {
             undo,
             clock,
             ops_since_checkpoint: 0,
+            archive_wal_buf: Vec::new(),
             metrics: OpMetrics::default(),
             config,
         };
@@ -315,8 +317,11 @@ impl StorageEngine {
         }
 
         // 2. Allocate commit_ts and persist WAL batch BEFORE modifying pages.
+        let now_ms = self.clock.now_ms();
         let commit_ts = self.tx_mgr.allocate_commit_ts(tx.tx_id)?;
-        let (first_lsn, last_lsn) = self.wal.append_batch_with_tx(commit_ts, &wal_entries)?;
+        let (first_lsn, last_lsn, encoded_wal) =
+            self.wal.append_batch_with_tx(commit_ts, now_ms, &wal_entries)?;
+        self.archive_wal_buf.extend_from_slice(&encoded_wal);
 
         // 3. Apply updates in-place to B+ Tree, pushing overwritten versions into RingUndoLog.
         for (idx, (key, op)) in tx.staged.into_iter().enumerate() {
@@ -501,6 +506,31 @@ impl StorageEngine {
     /// Exports Golden Signals & engine counters in Prometheus exposition format.
     pub fn prometheus_metrics(&self) -> String {
         render_prometheus(&self.stats(), &self.metrics)
+    }
+
+    /// Drains newly committed WAL frame bytes queued for async object-storage shipping.
+    pub fn drain_archive_wal(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.archive_wal_buf)
+    }
+
+    /// Flushes all pages cleanly and returns `(commit_ts, wal_lsn, clock_now_ms, all_4k_pages)`
+    /// for consistent base snapshot upload to object storage.
+    pub fn export_consistent_snapshot(&mut self) -> Result<(u64, u64, u64, Vec<u8>)> {
+        self.checkpoint()?;
+        let num_pages = self.pool.num_pages();
+        let mut raw_pages = Vec::with_capacity(num_pages as usize * PAGE_SIZE);
+        for pid in 0..num_pages {
+            self.pool.with_page(pid, |page| {
+                raw_pages.extend_from_slice(&page.data);
+                Ok(())
+            })?;
+        }
+        Ok((
+            self.meta.last_commit_ts,
+            self.wal.current_lsn(),
+            self.clock.now_ms(),
+            raw_pages,
+        ))
     }
 }
 

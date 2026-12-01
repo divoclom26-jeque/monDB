@@ -24,11 +24,16 @@ Ultra-lightweight, zero-dependency Rust database engine built with deterministic
 - **Deterministic Simulation Testing (DST) & Prometheus Metrics** (`src/dst.rs`, `src/metrics.rs`)
   - Fault-injecting `SimulatedStorage` verified across multi-seed runs + live `/metrics` Prometheus exposition.
 
+- **Object-Storage PITR & Embedded Raft HA** (`src/pitr.rs`, `src/raft.rs`)
+  - Continuous WAL segment streaming + CRC32C-verified base snapshots with exact-millisecond `restore_to_point_in_time`.
+  - Embedded Raft consensus state machine (majority quorum, §5.4.1/§5.4.2 safety, automatic failover) with TCP peer RPC transport.
+
 ## Build, Test & Run
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo run --release -- --demo
-cargo run --release -- --data-dir ./litecore_data --http 127.0.0.1:8080 --pg 127.0.0.1:5432
+cargo run --release -- --data-dir ./litecore_data --backup-dir ./litecore_backup --http 127.0.0.1:8080 --pg 127.0.0.1:5432
+cargo run --release -- restore --backup-dir ./litecore_backup --target-time-ms 1700000000000 --data-dir ./litecore_restored
 ```
