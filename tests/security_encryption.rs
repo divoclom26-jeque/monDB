@@ -185,3 +185,92 @@ fn secure_http_enforces_rbac_tenant_rls_and_tamper_evident_audit() {
     guard.audit.tamper_entry_for_test(1, "FORGED_ACTION");
     assert!(!guard.audit.verify_chain());
 }
+
+#[test]
+fn audit_log_reloads_and_continues_hash_chain_across_restarts() {
+    let dir = std::env::temp_dir().join(format!("litecore_audit_reload_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("audit.jsonl");
+    let clock = SimulatedClock::new(1_000);
+
+    {
+        let mut log = AuditLog::open_file(&path).unwrap();
+        log.record(&clock, "admin", "PUT", "/kv/k1", "OK").unwrap();
+        log.record(&clock, "admin", "GET", "/kv/k1", "OK").unwrap();
+        assert_eq!(log.entries().len(), 2);
+    }
+
+    {
+        let mut reopened = AuditLog::open_file(&path).unwrap();
+        assert_eq!(reopened.entries().len(), 2);
+        reopened
+            .record(&clock, "auditor", "AUDIT_READ", "/audit", "OK")
+            .unwrap();
+        assert_eq!(reopened.entries().len(), 3);
+        assert_eq!(reopened.entries()[2].seq, 3);
+        assert!(reopened.verify_chain());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sql_session_rollback_update_and_show_work_transactionally() {
+    let sim = Arc::new(SimulatedStorage::new(808));
+    let mut db = StorageEngine::open(sim, EngineConfig::default()).unwrap();
+    let mut session = litecore::Session::default();
+
+    // Transactional rollback on INSERT INTO must leave collection empty!
+    session.execute(&mut db, "BEGIN").unwrap();
+    session
+        .execute(
+            &mut db,
+            r#"INSERT INTO orders (id, doc) VALUES ('o1', '{"tenant":"acme","amount":100}')"#,
+        )
+        .unwrap();
+    session.execute(&mut db, "ROLLBACK").unwrap();
+
+    let res = session
+        .execute(&mut db, "SELECT * FROM orders LIMIT 10")
+        .unwrap();
+    assert_eq!(
+        res,
+        litecore::QueryResult::Rows {
+            columns: vec!["id".into(), "doc".into()],
+            rows: vec![]
+        }
+    );
+
+    // Commit + UPDATE + SHOW COLLECTIONS / SHOW INDEXES
+    session.execute(&mut db, "CREATE INDEX orders(tenant)").unwrap();
+    session
+        .execute(
+            &mut db,
+            r#"INSERT INTO orders (id, doc) VALUES ('o1', '{"tenant":"acme","amount":100}')"#,
+        )
+        .unwrap();
+    session
+        .execute(
+            &mut db,
+            r#"UPDATE orders SET doc = '{"tenant":"acme","amount":250}' WHERE id = 'o1'"#,
+        )
+        .unwrap();
+
+    let cols = session.execute(&mut db, "SHOW COLLECTIONS").unwrap();
+    assert_eq!(
+        cols,
+        litecore::QueryResult::Rows {
+            columns: vec!["collection".into()],
+            rows: vec![vec!["orders".into()]]
+        }
+    );
+    let idxs = session.execute(&mut db, "SHOW INDEXES ON orders").unwrap();
+    assert_eq!(
+        idxs,
+        litecore::QueryResult::Rows {
+            columns: vec!["collection".into(), "field".into()],
+            rows: vec![vec!["orders".into(), "tenant".into()]]
+        }
+    );
+}

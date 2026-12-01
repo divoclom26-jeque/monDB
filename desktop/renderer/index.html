@@ -12,7 +12,8 @@
     <header class="titlebar">
       <div class="title-left">
         <strong>LiteCore Studio</strong>
-        <span class="menu-item" id="menu-open-dir">Open Data Dir</span>
+        <span class="menu-item" id="menu-new-tab">New Query</span>
+        <span class="menu-item" id="menu-settings">Settings / Encryption</span>
         <span class="menu-item" id="menu-checkpoint">Checkpoint</span>
         <span class="menu-item" id="menu-metrics">Metrics</span>
         <span class="menu-item" id="menu-audit">Audit</span>
@@ -35,11 +36,11 @@
         <button class="act-btn" id="act-search" title="Command Palette (Ctrl+K)">
           <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
         </button>
-        <button class="act-btn" data-view="pitr" title="PITR Restore">
+        <button class="act-btn" data-view="pitr" title="PITR Snapshots & Restore">
           <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
         </button>
-        <button class="act-btn" data-view="metrics" title="Live Telemetry">
-          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M4 19h16M7 16V9M12 16V5M17 16v-4"/></svg>
+        <button class="act-btn" data-view="raft" title="Raft HA & Telemetry">
+          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2L6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></svg>
         </button>
         <button class="act-btn" data-view="audit" title="Security & Audit Chain">
           <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M12 3l7 4v5c0 5-3.5 8.5-7 9.5-3.5-1-7-4.5-7-9.5V7l7-4z"/></svg>
@@ -58,7 +59,11 @@
             <div id="script-tree"></div>
           </div>
           <div class="tree-section">
-            <div class="tree-title">&#9662; LIVE KEYS &amp; COLLECTIONS</div>
+            <div class="tree-title">&#9662; COLLECTIONS &amp; INDEXES</div>
+            <div id="collections-tree"></div>
+          </div>
+          <div class="tree-section">
+            <div class="tree-title">&#9662; LIVE KEYS (B+ TREE)</div>
             <div id="live-keys-tree"></div>
           </div>
         </div>
@@ -69,7 +74,7 @@
         <div class="tab-bar" id="tab-bar"></div>
         <div class="breadcrumb">
           <span id="breadcrumb-text">litecore_data &rsaquo; scripts &rsaquo; 01_quickstart.sql</span>
-          <span>Ctrl+Enter: Execute &middot; Sidecar Auth: Active</span>
+          <span>Ctrl+Enter: Run &middot; Ctrl+N: New Tab &middot; Ctrl+K: Palette</span>
         </div>
 
         <div class="editor-wrap">
@@ -84,6 +89,7 @@
               <button class="btm-tab" data-btm="terminal">Sidecar Logs</button>
               <button class="btm-tab" data-btm="metrics">Prometheus Metrics</button>
               <button class="btm-tab" data-btm="pitr">PITR Restore</button>
+              <button class="btm-tab" data-btm="raft">Raft HA</button>
               <button class="btm-tab" data-btm="audit">Audit Chain</button>
             </div>
             <span id="exec-meta" style="font-family:var(--mono);font-size:11px;color:var(--fg-muted)">Ready</span>
@@ -94,6 +100,7 @@
             <div id="panel-terminal" class="hidden"></div>
             <div id="panel-metrics" class="hidden"></div>
             <div id="panel-pitr" class="hidden"></div>
+            <div id="panel-raft" class="hidden"></div>
             <div id="panel-audit" class="hidden"></div>
           </div>
         </div>
@@ -105,7 +112,7 @@
       <div class="status-group">
         <span id="sb-conn">&#9679; Connecting...</span>
         <span id="sb-pg">PGWire: --</span>
-        <span id="sb-enc">Mode: Local + RBAC</span>
+        <span id="sb-enc">Mode: Auth + Audit</span>
       </div>
       <div class="status-group">
         <span id="sb-cursor">Ln 1, Col 1</span>
@@ -120,6 +127,41 @@
     <div class="palette-box">
       <input class="palette-inp" id="palette-inp" placeholder="Type command or script..." />
       <div class="palette-list" id="palette-list"></div>
+    </div>
+  </div>
+
+  <!-- Settings / Encryption Modal -->
+  <div class="modal-bg hidden" id="settings-modal">
+    <div class="palette-box" style="padding:14px;display:flex;flex-direction:column;gap:10px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong style="font-size:13px;">Workspace &amp; Encryption Settings</strong>
+        <button class="btn-sec" id="settings-close">&times;</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+        <label>Data Directory</label>
+        <div style="display:flex;gap:6px;">
+          <input class="inp" id="set-data-dir" style="flex:1;" />
+          <button class="btn-sec" id="pick-data-dir">Browse</button>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+        <label>PITR Backup Directory</label>
+        <div style="display:flex;gap:6px;">
+          <input class="inp" id="set-backup-dir" style="flex:1;" />
+          <button class="btn-sec" id="pick-backup-dir">Browse</button>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+        <label>ChaCha20-Poly1305 256-bit Key (64 hex chars, optional)</label>
+        <div style="display:flex;gap:6px;">
+          <input class="inp" id="set-key-hex" placeholder="Leave blank for unencrypted local dev" style="flex:1;" />
+          <button class="btn-sec" id="gen-key-hex">Generate</button>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:4px;">
+        <button class="btn-sec" id="settings-cancel">Cancel</button>
+        <button class="run-btn" id="settings-apply">Apply &amp; Restart Engine</button>
+      </div>
     </div>
   </div>
 

@@ -67,6 +67,11 @@ enum Statement {
         doc_id: String,
         doc: DocValue,
     },
+    UpdateDoc {
+        collection: String,
+        doc_id: String,
+        doc: DocValue,
+    },
     Select {
         collection: String,
         where_clause: WhereClause,
@@ -75,6 +80,10 @@ enum Statement {
     DeleteDoc {
         collection: String,
         doc_id: String,
+    },
+    ShowCollections,
+    ShowIndexes {
+        collection: Option<String>,
     },
 }
 
@@ -189,20 +198,65 @@ impl Session {
             }
             Statement::CreateCollection { name } => Ok(QueryResult::Ok(format!("CREATE {name}"))),
             Statement::CreateIndex { collection, field } => {
-                DocumentStore::create_index(engine, &collection, &field)?;
+                if let Some(tx) = self.active_tx.as_mut() {
+                    DocumentStore::create_index_in_tx(engine, tx, &collection, &field)?;
+                } else {
+                    DocumentStore::create_index(engine, &collection, &field)?;
+                }
                 Ok(QueryResult::Ok(format!("INDEX {collection}.{field}")))
             }
             Statement::InsertDoc {
                 collection,
                 doc_id,
                 doc,
+            }
+            | Statement::UpdateDoc {
+                collection,
+                doc_id,
+                doc,
             } => {
-                DocumentStore::put_doc(engine, &collection, &doc_id, &doc)?;
+                if let Some(tx) = self.active_tx.as_mut() {
+                    let saved =
+                        DocumentStore::put_doc_in_tx(engine, tx, &collection, &doc_id, &doc)?;
+                    if saved > 0 {
+                        engine.record_index_updates_saved(saved);
+                    }
+                } else {
+                    DocumentStore::put_doc(engine, &collection, &doc_id, &doc)?;
+                }
                 Ok(QueryResult::Count(1))
             }
             Statement::DeleteDoc { collection, doc_id } => {
-                let deleted = DocumentStore::delete_doc(engine, &collection, &doc_id)?;
+                let deleted = if let Some(tx) = self.active_tx.as_mut() {
+                    DocumentStore::delete_doc_in_tx(engine, tx, &collection, &doc_id)?
+                } else {
+                    DocumentStore::delete_doc(engine, &collection, &doc_id)?
+                };
                 Ok(QueryResult::Count(usize::from(deleted)))
+            }
+            Statement::ShowCollections => {
+                let cols = DocumentStore::list_collections(engine)?;
+                let rows = cols.into_iter().map(|c| vec![c]).collect();
+                Ok(QueryResult::Rows {
+                    columns: vec!["collection".into()],
+                    rows,
+                })
+            }
+            Statement::ShowIndexes { collection } => {
+                let target_cols = match collection {
+                    Some(c) => vec![c],
+                    None => DocumentStore::list_collections(engine)?,
+                };
+                let mut rows = Vec::new();
+                for col in target_cols {
+                    for field in DocumentStore::list_indexes(engine, &col)? {
+                        rows.push(vec![col.clone(), field]);
+                    }
+                }
+                Ok(QueryResult::Rows {
+                    columns: vec!["collection".into(), "field".into()],
+                    rows,
+                })
             }
             Statement::Select {
                 collection,
@@ -210,30 +264,59 @@ impl Session {
                 limit,
             } => {
                 let docs: Vec<(String, DocValue)> = match where_clause {
-                    WhereClause::ById(id) => match DocumentStore::get_doc(engine, &collection, &id)? {
-                        Some(d) => vec![(id, d)],
-                        None => Vec::new(),
-                    },
+                    WhereClause::ById(id) => {
+                        let got = if let Some(tx) = self.active_tx.as_ref() {
+                            DocumentStore::get_doc_in_tx(engine, tx, &collection, &id)?
+                        } else {
+                            DocumentStore::get_doc(engine, &collection, &id)?
+                        };
+                        match got {
+                            Some(d) => vec![(id, d)],
+                            None => Vec::new(),
+                        }
+                    }
                     WhereClause::Eq { field, value } => {
-                        DocumentStore::query_eq(engine, &collection, &field, &value, limit)?
+                        if let Some(tx) = self.active_tx.as_ref() {
+                            DocumentStore::query_eq_in_tx(engine, tx, &collection, &field, &value, limit)?
+                        } else {
+                            DocumentStore::query_eq(engine, &collection, &field, &value, limit)?
+                        }
                     }
                     WhereClause::Range {
                         field,
                         min_inc,
                         max_exc,
-                    } => DocumentStore::query_range(
-                        engine,
-                        &collection,
-                        &field,
-                        min_inc.as_ref(),
-                        max_exc.as_ref(),
-                        limit,
-                    )?,
+                    } => {
+                        if let Some(tx) = self.active_tx.as_ref() {
+                            DocumentStore::query_range_in_tx(
+                                engine,
+                                tx,
+                                &collection,
+                                &field,
+                                min_inc.as_ref(),
+                                max_exc.as_ref(),
+                                limit,
+                            )?
+                        } else {
+                            DocumentStore::query_range(
+                                engine,
+                                &collection,
+                                &field,
+                                min_inc.as_ref(),
+                                max_exc.as_ref(),
+                                limit,
+                            )?
+                        }
+                    }
                     WhereClause::None => {
                         let prefix = format!("d/{collection}\0");
                         let mut upper = prefix.as_bytes().to_vec();
                         *upper.last_mut().unwrap() += 1;
-                        let raw = engine.scan(prefix.as_bytes(), Some(&upper), limit)?;
+                        let raw = if let Some(tx) = self.active_tx.as_ref() {
+                            engine.tx_scan(tx, prefix.as_bytes(), Some(&upper), limit)?
+                        } else {
+                            engine.scan(prefix.as_bytes(), Some(&upper), limit)?
+                        };
                         let mut out = Vec::with_capacity(raw.len());
                         for (k, v) in raw {
                             let id = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
@@ -380,8 +463,10 @@ fn parse_statement(input: &str) -> Result<Statement> {
         "SCAN" => parse_scan(&toks),
         "CREATE" => parse_create(&toks),
         "INSERT" => parse_insert(&toks),
+        "UPDATE" => parse_update(&toks),
         "SELECT" => parse_select(&toks),
         "DELETE" => parse_delete(&toks),
+        "SHOW" => parse_show(&toks),
         _ => Err(DbError::CorruptWal {
             offset: 0,
             reason: "unsupported SQL/KV keyword",
@@ -473,6 +558,63 @@ fn parse_insert(toks: &[Token]) -> Result<Statement> {
         doc_id,
         doc,
     })
+}
+
+fn parse_update(toks: &[Token]) -> Result<Statement> {
+    // UPDATE <collection> SET doc = '<json>' WHERE id = '<id>'
+    let collection = expect_str_or_ident(toks, 1)?;
+    if !is_kw(toks, 2, "SET") {
+        return Err(DbError::CorruptWal {
+            offset: 2,
+            reason: "expected SET after UPDATE <collection>",
+        });
+    }
+    let mut pos = 3;
+    if toks.get(pos + 1) == Some(&Token::Op("=".to_string())) {
+        pos += 2;
+    }
+    let json_str = expect_str_or_ident(toks, pos)?;
+    pos += 1;
+    if !is_kw(toks, pos, "WHERE") {
+        return Err(DbError::CorruptWal {
+            offset: pos as u64,
+            reason: "expected WHERE id = '...' in UPDATE",
+        });
+    }
+    let field = expect_str_or_ident(toks, pos + 1)?;
+    let op = expect_op(toks, pos + 2)?;
+    if !field.eq_ignore_ascii_case("id") || op != "=" {
+        return Err(DbError::CorruptWal {
+            offset: (pos + 1) as u64,
+            reason: "UPDATE requires WHERE id = '...'",
+        });
+    }
+    let doc_id = expect_str_or_ident(toks, pos + 3)?;
+    let doc = DocValue::from_json_str(&json_str)?;
+    Ok(Statement::UpdateDoc {
+        collection,
+        doc_id,
+        doc,
+    })
+}
+
+fn parse_show(toks: &[Token]) -> Result<Statement> {
+    let what = expect_ident_upper(toks, 1)?;
+    match what.as_str() {
+        "COLLECTIONS" | "TABLES" => Ok(Statement::ShowCollections),
+        "INDEXES" => {
+            let collection = if toks.len() >= 4 && is_kw(toks, 2, "ON") {
+                Some(expect_str_or_ident(toks, 3)?)
+            } else {
+                None
+            };
+            Ok(Statement::ShowIndexes { collection })
+        }
+        _ => Err(DbError::CorruptWal {
+            offset: 1,
+            reason: "expected COLLECTIONS or INDEXES after SHOW",
+        }),
+    }
 }
 
 fn parse_select(toks: &[Token]) -> Result<Statement> {

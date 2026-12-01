@@ -3,10 +3,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use litecore::{
-    restore_to_point_in_time, run_dst_seed, start_http_server, start_pgwire_server,
-    start_secure_http_server, AuditLog, AuthRole, DiskStorage, DstConfig, EncryptedDiskStorage,
-    EngineConfig, HttpSecurityContext, Keyring, LocalObjectStore, PitrShipper, SecurityManager,
-    SimulatedStorage, StorageBackend, StorageEngine, SystemClock, WalEntry,
+    restore_to_point_in_time, run_dst_seed, start_enterprise_http_server, start_pgwire_server,
+    start_raft_peer_server, AuditLog, AuthRole, DiskStorage, DstConfig, EncryptedDiskStorage,
+    EngineConfig, HttpRuntimeContext, HttpSecurityContext, Keyring, LocalObjectStore, PitrShipper,
+    RaftNode, SecurityManager, SimulatedStorage, StorageBackend, StorageEngine, SystemClock,
+    WalEntry,
 };
 
 fn main() -> litecore::Result<()> {
@@ -53,6 +54,35 @@ fn main() -> litecore::Result<()> {
         },
     )?));
 
+    // Optional embedded Raft peer RPC server when --raft-id & --raft-addr are supplied
+    let raft_id: Option<u64> = flag_value(&args, "--raft-id").and_then(|s| s.parse().ok());
+    let raft_addr = flag_value(&args, "--raft-addr");
+    let raft_peers: Vec<u64> = flag_value(&args, "--raft-peers")
+        .map(|s| {
+            s.split(',')
+                .filter_map(|p| p.split('=').next()?.trim().parse::<u64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut _raft_handle = None;
+    let raft_node = if let (Some(rid), Some(raddr)) = (raft_id, raft_addr) {
+        let raft_disk = Arc::new(DiskStorage::open(format!("{data_dir}/raft_log"))?);
+        let raft_eng = StorageEngine::open(
+            raft_disk,
+            EngineConfig {
+                max_buffer_bytes: 4 * 1024 * 1024,
+                undo_capacity_slots: 1024,
+                auto_checkpoint_ops: Some(500),
+            },
+        )?;
+        let node = Arc::new(Mutex::new(RaftNode::new(rid, raft_peers, raft_eng)));
+        _raft_handle = Some(start_raft_peer_server(&raddr, node.clone())?);
+        Some(node)
+    } else {
+        None
+    };
+
     if let Some(ref bdir) = backup_dir {
         let store = Arc::new(LocalObjectStore::open(bdir)?);
         let mut shipper = PitrShipper::new(store)?;
@@ -72,16 +102,23 @@ fn main() -> litecore::Result<()> {
     let admin_token = flag_value(&args, "--admin-token")
         .or_else(|| env::var("LITECORE_ADMIN_TOKEN").ok());
 
-    let http = if let Some(tok) = admin_token {
+    let sec_ctx = if let Some(tok) = admin_token {
         let mut sec = SecurityManager::new();
         sec.register_token("admin", &tok, AuthRole::Admin, None);
         let audit_path = format!("{data_dir}/audit.jsonl");
         let audit = AuditLog::open_file(&audit_path)?;
-        let ctx = Arc::new(Mutex::new(HttpSecurityContext::new(sec, audit)));
-        start_secure_http_server(&http_addr, engine.clone(), ctx, max_conns)?
+        Some(Arc::new(Mutex::new(HttpSecurityContext::new(sec, audit))))
     } else {
-        start_http_server(&http_addr, engine.clone(), max_conns)?
+        None
     };
+
+    let runtime_ctx = HttpRuntimeContext {
+        encrypted: key_hex.is_some(),
+        backup_dir,
+        raft_node,
+    };
+
+    let http = start_enterprise_http_server(&http_addr, engine.clone(), sec_ctx, runtime_ctx, max_conns)?;
 
     let pg = start_pgwire_server(&pg_addr, engine.clone(), max_conns)?;
 

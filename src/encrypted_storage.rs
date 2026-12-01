@@ -10,6 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::crypto::{chacha20_poly1305_decrypt, chacha20_poly1305_encrypt};
 use crate::error::{DbError, Result};
@@ -33,10 +34,14 @@ impl Keyring {
     pub fn new(initial_key_id: u32, dek: [u8; 32]) -> Self {
         let mut deks = BTreeMap::new();
         deks.insert(initial_key_id, dek);
+        // Seed nonce counter from high-resolution epoch nanos so restarts never reuse a nonce.
+        let boot_seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1u64, |d| (d.as_nanos() as u64) | 1);
         Self {
             deks,
             active_key_id: initial_key_id,
-            nonce_counter: 1,
+            nonce_counter: boot_seed,
         }
     }
 
@@ -63,8 +68,9 @@ impl Keyring {
         let ctr = self.nonce_counter;
         self.nonce_counter = self.nonce_counter.wrapping_add(1);
         let mut nonce = [0u8; 12];
-        nonce[0..8].copy_from_slice(&domain_id.to_le_bytes());
-        nonce[8..12].copy_from_slice(&(ctr as u32).to_le_bytes());
+        // Mix domain_id (low 32 bits) + monotonic 64-bit boot-seeded counter (8 bytes) -> unique 96-bit nonce.
+        nonce[0..4].copy_from_slice(&(domain_id as u32).to_le_bytes());
+        nonce[4..12].copy_from_slice(&ctr.to_le_bytes());
         nonce
     }
 

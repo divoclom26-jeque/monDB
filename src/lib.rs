@@ -41,7 +41,10 @@ pub use raft::{
     SimulatedRaftCluster,
 };
 pub use security::{Permission, Principal, Role as AuthRole, SecurityManager};
-pub use server::{start_http_server, start_secure_http_server, HttpSecurityContext, ServerHandle};
+pub use server::{
+    start_enterprise_http_server, start_http_server, start_secure_http_server, HttpRuntimeContext,
+    HttpSecurityContext, ServerHandle,
+};
 pub use sql::{QueryResult, Session};
 pub use storage::{DiskStorage, FaultConfig, SimulatedStorage, StorageBackend};
 pub use wal::{WalEntry, WalOp};

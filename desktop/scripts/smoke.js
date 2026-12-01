@@ -41,9 +41,27 @@ async function main() {
     const auditJson = JSON.parse(auditRes.body);
     assert.strictEqual(auditJson.valid, true);
 
+    // Verify new Phase 6.1 endpoints: /collections, /pitr/snapshot, /pitr/list, /raft/status, /health
+    const colsRes = await sidecar.request('GET', '/collections');
+    assert.strictEqual(colsRes.status, 200);
+    const cols = JSON.parse(colsRes.body);
+    assert.strictEqual(cols[0].name, 'users');
+
+    const snapRes = await sidecar.request('POST', '/pitr/snapshot');
+    assert.strictEqual(snapRes.status, 200);
+    const listRes = await sidecar.request('GET', '/pitr/list');
+    assert.strictEqual(listRes.status, 200);
+    assert(JSON.parse(listRes.body).snapshots.length >= 1);
+
+    const raftRes = await sidecar.request('GET', '/raft/status');
+    assert.strictEqual(raftRes.status, 200);
+    const healthRes = await sidecar.request('GET', '/health');
+    assert.strictEqual(JSON.parse(healthRes.body).encrypted, true);
+
     console.log('LiteCore Studio Electron-Sidecar Smoke Test PASSED:', {
       httpPort: st.httpPort,
       pgPort: st.pgPort,
+      collections: cols.length,
       auditEntries: auditJson.entries,
     });
   } finally {

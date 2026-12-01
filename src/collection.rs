@@ -4,9 +4,12 @@
 //! On document update, only secondary index fields whose values actually changed
 //! are updated in the B+ Tree & WAL; unchanged indexes incur zero writes.
 
+use std::collections::BTreeSet;
+
 use crate::doc::DocValue;
 use crate::engine::StorageEngine;
 use crate::error::Result;
+use crate::mvcc::Transaction;
 
 fn meta_prefix(collection: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(3 + collection.len());
@@ -71,12 +74,23 @@ impl DocumentStore {
     /// Registers a secondary index on `collection.field` and backfills existing documents.
     pub fn create_index(engine: &mut StorageEngine, collection: &str, field: &str) -> Result<()> {
         let mut tx = engine.begin_tx();
+        Self::create_index_in_tx(engine, &mut tx, collection, field)?;
+        engine.commit_tx(tx)?;
+        Ok(())
+    }
+
+    pub fn create_index_in_tx(
+        engine: &mut StorageEngine,
+        tx: &mut Transaction,
+        collection: &str,
+        field: &str,
+    ) -> Result<()> {
         let mkey = meta_key(collection, field);
         tx.put(&mkey, b"1");
 
         let d_start = doc_prefix(collection);
         let d_end = prefix_upper_bound(&d_start);
-        let docs = engine.tx_scan(&tx, &d_start, d_end.as_deref(), usize::MAX)?;
+        let docs = engine.tx_scan(tx, &d_start, d_end.as_deref(), usize::MAX)?;
 
         for (raw_key, raw_val) in docs {
             let doc_id = std::str::from_utf8(&raw_key[d_start.len()..]).unwrap_or("");
@@ -86,19 +100,25 @@ impl DocumentStore {
                 tx.put(&ikey, doc_id.as_bytes());
             }
         }
-
-        engine.commit_tx(tx)?;
         Ok(())
     }
 
     /// Lists all indexed fields registered for `collection`.
     pub fn list_indexes(engine: &mut StorageEngine, collection: &str) -> Result<Vec<String>> {
         let tx = engine.begin_tx();
+        let res = Self::list_indexes_in_tx(engine, &tx, collection);
+        engine.abort_tx(tx);
+        res
+    }
+
+    pub fn list_indexes_in_tx(
+        engine: &mut StorageEngine,
+        tx: &Transaction,
+        collection: &str,
+    ) -> Result<Vec<String>> {
         let m_start = meta_prefix(collection);
         let m_end = prefix_upper_bound(&m_start);
-        let rows = engine.tx_scan(&tx, &m_start, m_end.as_deref(), 256)?;
-        engine.abort_tx(tx);
-
+        let rows = engine.tx_scan(tx, &m_start, m_end.as_deref(), 256)?;
         Ok(rows
             .into_iter()
             .filter_map(|(k, _)| {
@@ -109,6 +129,26 @@ impl DocumentStore {
             .collect())
     }
 
+    /// Lists distinct collection names discovered from stored documents and index metadata.
+    pub fn list_collections(engine: &mut StorageEngine) -> Result<Vec<String>> {
+        let tx = engine.begin_tx();
+        let mut names = BTreeSet::new();
+        for prefix in [b"d/" as &[u8], b"m/"] {
+            let end = prefix_upper_bound(prefix);
+            let rows = engine.tx_scan(&tx, prefix, end.as_deref(), 2048)?;
+            for (k, _) in rows {
+                let rest = &k[2..];
+                if let Some(nul) = rest.iter().position(|&b| b == 0) {
+                    if let Ok(col) = std::str::from_utf8(&rest[..nul]) {
+                        names.insert(col.to_string());
+                    }
+                }
+            }
+        }
+        engine.abort_tx(tx);
+        Ok(names.into_iter().collect())
+    }
+
     /// Inserts or updates a document and atomically updates ONLY changed secondary indexes.
     pub fn put_doc(
         engine: &mut StorageEngine,
@@ -116,11 +156,26 @@ impl DocumentStore {
         doc_id: &str,
         doc: &DocValue,
     ) -> Result<()> {
-        let indexes = Self::list_indexes(engine, collection)?;
         let mut tx = engine.begin_tx();
+        let saved = Self::put_doc_in_tx(engine, &mut tx, collection, doc_id, doc)?;
+        engine.commit_tx(tx)?;
+        if saved > 0 {
+            engine.record_index_updates_saved(saved);
+        }
+        Ok(())
+    }
+
+    pub fn put_doc_in_tx(
+        engine: &mut StorageEngine,
+        tx: &mut Transaction,
+        collection: &str,
+        doc_id: &str,
+        doc: &DocValue,
+    ) -> Result<u64> {
+        let indexes = Self::list_indexes_in_tx(engine, tx, collection)?;
         let dkey = doc_key(collection, doc_id);
 
-        let old_doc = match engine.tx_get(&tx, &dkey)? {
+        let old_doc = match engine.tx_get(tx, &dkey)? {
             Some(bytes) => Some(DocValue::decode(&bytes)?),
             None => None,
         };
@@ -136,7 +191,6 @@ impl DocumentStore {
             let new_sk = doc.get_field(field).and_then(DocValue::encode_sort_key);
 
             if old_sk == new_sk {
-                // Zero write amplification for unchanged indexed fields!
                 if old_sk.is_some() {
                     saved_updates += 1;
                 }
@@ -153,11 +207,7 @@ impl DocumentStore {
             }
         }
 
-        engine.commit_tx(tx)?;
-        if saved_updates > 0 {
-            engine.record_index_updates_saved(saved_updates);
-        }
-        Ok(())
+        Ok(saved_updates)
     }
 
     pub fn get_doc(
@@ -165,7 +215,19 @@ impl DocumentStore {
         collection: &str,
         doc_id: &str,
     ) -> Result<Option<DocValue>> {
-        let Some(bytes) = engine.get(&doc_key(collection, doc_id))? else {
+        let tx = engine.begin_tx();
+        let res = Self::get_doc_in_tx(engine, &tx, collection, doc_id);
+        engine.abort_tx(tx);
+        res
+    }
+
+    pub fn get_doc_in_tx(
+        engine: &mut StorageEngine,
+        tx: &Transaction,
+        collection: &str,
+        doc_id: &str,
+    ) -> Result<Option<DocValue>> {
+        let Some(bytes) = engine.tx_get(tx, &doc_key(collection, doc_id))? else {
             return Ok(None);
         };
         Ok(Some(DocValue::decode(&bytes)?))
@@ -176,12 +238,26 @@ impl DocumentStore {
         collection: &str,
         doc_id: &str,
     ) -> Result<bool> {
-        let indexes = Self::list_indexes(engine, collection)?;
         let mut tx = engine.begin_tx();
+        let existed = Self::delete_doc_in_tx(engine, &mut tx, collection, doc_id)?;
+        if existed {
+            engine.commit_tx(tx)?;
+        } else {
+            engine.abort_tx(tx);
+        }
+        Ok(existed)
+    }
+
+    pub fn delete_doc_in_tx(
+        engine: &mut StorageEngine,
+        tx: &mut Transaction,
+        collection: &str,
+        doc_id: &str,
+    ) -> Result<bool> {
+        let indexes = Self::list_indexes_in_tx(engine, tx, collection)?;
         let dkey = doc_key(collection, doc_id);
 
-        let Some(old_bytes) = engine.tx_get(&tx, &dkey)? else {
-            engine.abort_tx(tx);
+        let Some(old_bytes) = engine.tx_get(tx, &dkey)? else {
             return Ok(false);
         };
         let old_doc = DocValue::decode(&old_bytes)?;
@@ -192,14 +268,26 @@ impl DocumentStore {
                 tx.delete(&idx_entry_key(collection, field, &sk, doc_id));
             }
         }
-
-        engine.commit_tx(tx)?;
         Ok(true)
     }
 
     /// Exact secondary-index lookup returning `(doc_id, DocValue)` pairs.
     pub fn query_eq(
         engine: &mut StorageEngine,
+        collection: &str,
+        field: &str,
+        value: &DocValue,
+        limit: usize,
+    ) -> Result<Vec<(String, DocValue)>> {
+        let tx = engine.begin_tx();
+        let res = Self::query_eq_in_tx(engine, &tx, collection, field, value, limit);
+        engine.abort_tx(tx);
+        res
+    }
+
+    pub fn query_eq_in_tx(
+        engine: &mut StorageEngine,
+        tx: &Transaction,
         collection: &str,
         field: &str,
         value: &DocValue,
@@ -212,23 +300,44 @@ impl DocumentStore {
         start.extend_from_slice(&sk);
         let end = prefix_upper_bound(&start);
 
-        let tx = engine.begin_tx();
-        let idx_rows = engine.tx_scan(&tx, &start, end.as_deref(), limit)?;
+        let idx_rows = engine.tx_scan(tx, &start, end.as_deref(), limit)?;
         let mut out = Vec::with_capacity(idx_rows.len());
         for (_, id_bytes) in idx_rows {
             if let Ok(doc_id) = std::str::from_utf8(&id_bytes) {
-                if let Some(raw_doc) = engine.tx_get(&tx, &doc_key(collection, doc_id))? {
+                if let Some(raw_doc) = engine.tx_get(tx, &doc_key(collection, doc_id))? {
                     out.push((doc_id.to_string(), DocValue::decode(&raw_doc)?));
                 }
             }
         }
-        engine.abort_tx(tx);
         Ok(out)
     }
 
     /// Ordered secondary-index range scan `[min_inclusive, max_exclusive)`.
     pub fn query_range(
         engine: &mut StorageEngine,
+        collection: &str,
+        field: &str,
+        min_inclusive: Option<&DocValue>,
+        max_exclusive: Option<&DocValue>,
+        limit: usize,
+    ) -> Result<Vec<(String, DocValue)>> {
+        let tx = engine.begin_tx();
+        let res = Self::query_range_in_tx(
+            engine,
+            &tx,
+            collection,
+            field,
+            min_inclusive,
+            max_exclusive,
+            limit,
+        );
+        engine.abort_tx(tx);
+        res
+    }
+
+    pub fn query_range_in_tx(
+        engine: &mut StorageEngine,
+        tx: &Transaction,
         collection: &str,
         field: &str,
         min_inclusive: Option<&DocValue>,
@@ -253,17 +362,15 @@ impl DocumentStore {
             None => prefix_upper_bound(&base),
         };
 
-        let tx = engine.begin_tx();
-        let idx_rows = engine.tx_scan(&tx, &start, end.as_deref(), limit)?;
+        let idx_rows = engine.tx_scan(tx, &start, end.as_deref(), limit)?;
         let mut out = Vec::with_capacity(idx_rows.len());
         for (_, id_bytes) in idx_rows {
             if let Ok(doc_id) = std::str::from_utf8(&id_bytes) {
-                if let Some(raw_doc) = engine.tx_get(&tx, &doc_key(collection, doc_id))? {
+                if let Some(raw_doc) = engine.tx_get(tx, &doc_key(collection, doc_id))? {
                     out.push((doc_id.to_string(), DocValue::decode(&raw_doc)?));
                 }
             }
         }
-        engine.abort_tx(tx);
         Ok(out)
     }
 }

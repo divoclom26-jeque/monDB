@@ -14,6 +14,8 @@ use crate::collection::DocumentStore;
 use crate::doc::DocValue;
 use crate::engine::StorageEngine;
 use crate::error::Result;
+use crate::pitr::{LocalObjectStore, ObjectStore, PitrShipper};
+use crate::raft::RaftNode;
 use crate::security::{Permission, SecurityManager};
 use crate::sql::{QueryResult, Session};
 
@@ -52,13 +54,21 @@ pub struct HttpSecurityContext {
     pub clock: Arc<dyn Clock>,
 }
 
+/// Optional runtime metadata (encryption flag, PITR backup dir, embedded Raft node).
+#[derive(Clone, Default)]
+pub struct HttpRuntimeContext {
+    pub encrypted: bool,
+    pub backup_dir: Option<String>,
+    pub raft_node: Option<Arc<Mutex<RaftNode>>>,
+}
+
 /// Starts a bounded open HTTP/1.1 server (no auth enforced; ideal for local dev/tests).
 pub fn start_http_server(
     bind_addr: &str,
     engine: Arc<Mutex<StorageEngine>>,
     max_connections: usize,
 ) -> Result<ServerHandle> {
-    start_http_with_security(bind_addr, engine, None, max_connections)
+    start_http_with_security(bind_addr, engine, None, HttpRuntimeContext::default(), max_connections)
 }
 
 /// Starts a zero-trust HTTP/1.1 server enforcing Bearer Auth, RBAC, Tenant RLS, and Audit Logging.
@@ -68,13 +78,31 @@ pub fn start_secure_http_server(
     security: Arc<Mutex<HttpSecurityContext>>,
     max_connections: usize,
 ) -> Result<ServerHandle> {
-    start_http_with_security(bind_addr, engine, Some(security), max_connections)
+    start_http_with_security(
+        bind_addr,
+        engine,
+        Some(security),
+        HttpRuntimeContext::default(),
+        max_connections,
+    )
+}
+
+/// Starts a full-featured enterprise HTTP/1.1 server with optional security and runtime context.
+pub fn start_enterprise_http_server(
+    bind_addr: &str,
+    engine: Arc<Mutex<StorageEngine>>,
+    security: Option<Arc<Mutex<HttpSecurityContext>>>,
+    runtime: HttpRuntimeContext,
+    max_connections: usize,
+) -> Result<ServerHandle> {
+    start_http_with_security(bind_addr, engine, security, runtime, max_connections)
 }
 
 fn start_http_with_security(
     bind_addr: &str,
     engine: Arc<Mutex<StorageEngine>>,
     sec_ctx: Option<Arc<Mutex<HttpSecurityContext>>>,
+    runtime: HttpRuntimeContext,
     max_connections: usize,
 ) -> Result<ServerHandle> {
     let listener = TcpListener::bind(bind_addr)?;
@@ -104,8 +132,9 @@ fn start_http_with_security(
             let eng = engine.clone();
             let act = active.clone();
             let sec = sec_ctx.clone();
+            let rt = runtime.clone();
             thread::spawn(move || {
-                let _ = handle_http_conn(stream, eng, sec);
+                let _ = handle_http_conn(stream, eng, sec, rt);
                 act.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -118,6 +147,7 @@ fn handle_http_conn(
     mut stream: TcpStream,
     engine: Arc<Mutex<StorageEngine>>,
     sec_ctx: Option<Arc<Mutex<HttpSecurityContext>>>,
+    runtime: HttpRuntimeContext,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -232,16 +262,23 @@ fn handle_http_conn(
     };
     let _ = actor_label;
 
-    let (status, reason, ctype, resp_body) = route_request(method, path, query, &body, &engine);
+    let (status, reason, ctype, resp_body) =
+        route_request(method, path, query, &body, &engine, &runtime);
     write_http_response(&mut stream, status, reason, ctype, &resp_body)
 }
 
 fn required_permission(method: &str, path: &str) -> (Permission, Option<String>) {
-    if path == "/metrics" {
+    if path == "/metrics" || path == "/raft/status" {
         return (Permission::ViewMetrics, None);
     }
     if path == "/audit" || path == "/audit/verify" {
         return (Permission::ViewAudit, None);
+    }
+    if path == "/pitr/snapshot" {
+        return (Permission::Checkpoint, None);
+    }
+    if path == "/pitr/list" || path == "/collections" {
+        return (Permission::Read, None);
     }
     if let Some(key) = path.strip_prefix("/kv/") {
         let perm = match method {
@@ -270,17 +307,102 @@ fn route_request(
     query: &str,
     body: &[u8],
     engine: &Arc<Mutex<StorageEngine>>,
+    runtime: &HttpRuntimeContext,
 ) -> (u16, &'static str, &'static str, Vec<u8>) {
+    if method == "GET" && path == "/raft/status" {
+        if let Some(ref raft_arc) = runtime.raft_node {
+            let n = raft_arc.lock().expect("raft mutex poisoned");
+            let peers_json: Vec<String> = n.peers.iter().map(u64::to_string).collect();
+            let payload = format!(
+                "{{\"enabled\":true,\"id\":{},\"role\":\"{:?}\",\"term\":{},\"commit_index\":{},\"last_applied\":{},\"peers\":[{}]}}",
+                n.id, n.role, n.current_term, n.commit_index, n.last_applied, peers_json.join(",")
+            );
+            return (200, "OK", "application/json", payload.into_bytes());
+        }
+        return (
+            200,
+            "OK",
+            "application/json",
+            br#"{"enabled":false,"role":"Standalone"}"#.to_vec(),
+        );
+    }
+
+    if method == "GET" && path == "/pitr/list" {
+        let Some(ref bdir) = runtime.backup_dir else {
+            return (
+                200,
+                "OK",
+                "application/json",
+                br#"{"enabled":false,"snapshots":[],"wal_segments":[]}"#.to_vec(),
+            );
+        };
+        match LocalObjectStore::open(bdir).and_then(|store| {
+            let snaps = store.list_prefix("snapshots/snap_")?;
+            let wals = store.list_prefix("wal/seg_")?;
+            Ok((snaps, wals))
+        }) {
+            Ok((snaps, wals)) => {
+                let s_json: Vec<String> = snaps.iter().map(|s| format!("\"{}\"", escape_json(s))).collect();
+                let w_json: Vec<String> = wals.iter().map(|w| format!("\"{}\"", escape_json(w))).collect();
+                let payload = format!(
+                    "{{\"enabled\":true,\"backup_dir\":\"{}\",\"snapshots\":[{}],\"wal_segments\":[{}]}}",
+                    escape_json(bdir),
+                    s_json.join(","),
+                    w_json.join(",")
+                );
+                return (200, "OK", "application/json", payload.into_bytes());
+            }
+            Err(e) => return err_500(&e),
+        }
+    }
+
     let mut eng = engine.lock().expect("engine mutex poisoned");
 
     match (method, path) {
         ("GET", "/health") => {
             let s = eng.stats();
             let payload = format!(
-                "{{\"status\":\"ok\",\"btree_height\":{},\"total_pages\":{},\"last_commit_ts\":{}}}",
-                s.btree_height, s.total_pages, s.last_commit_ts
+                "{{\"status\":\"ok\",\"encrypted\":{},\"btree_height\":{},\"total_pages\":{},\"last_commit_ts\":{}}}",
+                runtime.encrypted, s.btree_height, s.total_pages, s.last_commit_ts
             );
             (200, "OK", "application/json", payload.into_bytes())
+        }
+        ("GET", "/collections") => match DocumentStore::list_collections(&mut eng) {
+            Ok(cols) => {
+                let mut items = Vec::with_capacity(cols.len());
+                for c in cols {
+                    let idxs = DocumentStore::list_indexes(&mut eng, &c).unwrap_or_default();
+                    let idx_json: Vec<String> = idxs.iter().map(|i| format!("\"{}\"", escape_json(i))).collect();
+                    items.push(format!(
+                        "{{\"name\":\"{}\",\"indexes\":[{}]}}",
+                        escape_json(&c),
+                        idx_json.join(",")
+                    ));
+                }
+                (200, "OK", "application/json", format!("[{}]", items.join(",")).into_bytes())
+            }
+            Err(e) => err_500(&e),
+        },
+        ("POST", "/pitr/snapshot") => {
+            let Some(ref bdir) = runtime.backup_dir else {
+                return (400, "Bad Request", "application/json", br#"{"error":"backup-dir not configured"}"#.to_vec());
+            };
+            match LocalObjectStore::open(bdir).and_then(|store| {
+                let mut shipper = PitrShipper::new(Arc::new(store))?;
+                let wal_key = shipper.ship_pending_wal(&mut eng)?;
+                let snap_key = shipper.upload_base_snapshot(&mut eng)?;
+                Ok((snap_key, wal_key))
+            }) {
+                Ok((snap_key, wal_key)) => {
+                    let payload = format!(
+                        "{{\"snapshot\":\"{}\",\"shipped_wal\":{}}}",
+                        escape_json(&snap_key),
+                        wal_key.map_or("null".to_string(), |w| format!("\"{}\"", escape_json(&w)))
+                    );
+                    (200, "OK", "application/json", payload.into_bytes())
+                }
+                Err(e) => err_500(&e),
+            }
         }
         ("GET", "/metrics") => (
             200,
@@ -293,15 +415,23 @@ fn route_request(
             let mut session = Session::default();
             let stmts = split_sql_statements(&sql);
             let mut last_res = Ok(QueryResult::Ok("EMPTY".to_string()));
+            let mut last_data_res: Option<QueryResult> = None;
             for stmt in stmts {
                 last_res = session.execute(&mut eng, &stmt);
-                if last_res.is_err() {
-                    break;
+                match &last_res {
+                    Ok(qr @ (QueryResult::Rows { .. } | QueryResult::Value(_))) => {
+                        last_data_res = Some(qr.clone());
+                    }
+                    Err(_) => break,
+                    _ => {}
                 }
             }
             session.close(&mut eng);
             match last_res {
-                Ok(qr) => (200, "OK", "application/json", query_result_to_json(&qr).into_bytes()),
+                Ok(final_qr) => {
+                    let display_qr = last_data_res.unwrap_or(final_qr);
+                    (200, "OK", "application/json", query_result_to_json(&display_qr).into_bytes())
+                }
                 Err(e) => (
                     400,
                     "Bad Request",

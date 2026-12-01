@@ -4,12 +4,12 @@
 //! Modifying, deleting, or reordering any historical record immediately breaks `verify_chain()`.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 use crate::clock::Clock;
 use crate::crypto::sha256_hex;
-use crate::error::Result;
+use crate::error::{DbError, Result};
 
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -80,15 +80,45 @@ impl AuditLog {
     }
 
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
-        Ok(Self {
-            entries: Vec::new(),
-            last_hash: GENESIS_HASH.to_string(),
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut entries = Vec::new();
+        let mut last_hash = GENESIS_HASH.to_string();
+
+        if path.exists() {
+            let read_file = File::open(path)?;
+            let reader = BufReader::new(read_file);
+            for (line_no, line_res) in reader.lines().enumerate() {
+                let line = line_res?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let parsed = parse_audit_json_line(trimmed).ok_or(DbError::CorruptWal {
+                    offset: line_no as u64,
+                    reason: "corrupt JSON line in audit log",
+                })?;
+                last_hash = parsed.hash.clone();
+                entries.push(parsed);
+            }
+        }
+
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let log = Self {
+            entries,
+            last_hash,
             file: Some(file),
-        })
+        };
+        if !log.verify_chain() {
+            return Err(DbError::CorruptWal {
+                offset: 0,
+                reason: "audit log hash chain verification failed on startup",
+            });
+        }
+        Ok(log)
     }
 
     /// Appends an immutable, hash-chained audit record (never logs raw values/secrets).
@@ -166,4 +196,52 @@ impl AuditLog {
             e.action = new_action.to_string();
         }
     }
+}
+
+fn parse_audit_json_line(line: &str) -> Option<AuditEntry> {
+    let seq = extract_json_u64(line, "\"seq\":")?;
+    let ts_ms = extract_json_u64(line, "\"ts_ms\":")?;
+    let actor = extract_json_str(line, "\"actor\":\"")?;
+    let action = extract_json_str(line, "\"action\":\"")?;
+    let resource = extract_json_str(line, "\"resource\":\"")?;
+    let outcome = extract_json_str(line, "\"outcome\":\"")?;
+    let prev_hash = extract_json_str(line, "\"prev_hash\":\"")?;
+    let hash = extract_json_str(line, "\"hash\":\"")?;
+    Some(AuditEntry {
+        seq,
+        ts_ms,
+        actor,
+        action,
+        resource,
+        outcome,
+        prev_hash,
+        hash,
+    })
+}
+
+fn extract_json_u64(line: &str, key: &str) -> Option<u64> {
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find([',', '}']).unwrap_or(rest.len());
+    rest[..end].trim().parse().ok()
+}
+
+fn extract_json_str(line: &str, key: &str) -> Option<String> {
+    let start = line.find(key)? + key.len();
+    let bytes = line.as_bytes();
+    let mut i = start;
+    let mut out = String::new();
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some(out);
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    None
 }
