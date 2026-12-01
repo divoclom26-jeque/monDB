@@ -291,9 +291,16 @@ fn route_request(
         ("POST", "/sql") => {
             let sql = String::from_utf8_lossy(body);
             let mut session = Session::default();
-            let res = session.execute(&mut eng, &sql);
+            let stmts = split_sql_statements(&sql);
+            let mut last_res = Ok(QueryResult::Ok("EMPTY".to_string()));
+            for stmt in stmts {
+                last_res = session.execute(&mut eng, &stmt);
+                if last_res.is_err() {
+                    break;
+                }
+            }
             session.close(&mut eng);
-            match res {
+            match last_res {
                 Ok(qr) => (200, "OK", "application/json", query_result_to_json(&qr).into_bytes()),
                 Err(e) => (
                     400,
@@ -370,6 +377,42 @@ impl HttpSecurityContext {
             clock: Arc::new(SystemClock),
         }
     }
+}
+
+fn split_sql_statements(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut curr = String::new();
+    let mut in_single_quote = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if !in_single_quote && c == '-' && chars.peek() == Some(&'-') {
+            // Skip `--` single-line SQL comment
+            for ch in chars.by_ref() {
+                if ch == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '\'' {
+            in_single_quote = !in_single_quote;
+            curr.push(c);
+        } else if c == ';' && !in_single_quote {
+            let trimmed = curr.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            curr.clear();
+        } else {
+            curr.push(c);
+        }
+    }
+    let trimmed = curr.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
+    }
+    out
 }
 
 fn parse_query_u64(query: &str, key: &str) -> Option<u64> {

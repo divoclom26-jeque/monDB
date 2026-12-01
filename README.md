@@ -23,7 +23,20 @@ Ultra-lightweight, zero-dependency Enterprise Rust Database Engine built with de
   - Salted SHA-256 **RBAC** (`Admin`, `ReadWrite`, `ReadOnly`, `Auditor`), **Tenant Row-Level Security (RLS)**, and **SHA-256 hash-chained tamper-evident JSON audit log**.
 - **Deterministic Simulation Testing (DST) & Benchmarks** (`src/dst.rs`, `src/metrics.rs`, `Dockerfile`)
 
+## Electron Desktop IDE (`LiteCore Studio`)
+
+A VS Code-style Electron desktop workbench in `desktop/` that spawns the 800 KB `litecore` Rust binary as an authenticated sidecar:
+
+```bash
+cargo build --release
+cd desktop
+npm install
+npm run test:smoke
+npm start
+```
+
 ## Build, Test, Benchmark & Run
+
 
 ```bash
 cargo test

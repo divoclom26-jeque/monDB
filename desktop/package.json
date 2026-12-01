@@ -1,0 +1,13 @@
+{
+  "name": "litecore-studio",
+  "version": "0.1.0",
+  "description": "VS Code-style Electron Desktop IDE for LiteCore (monDB) Storage Engine",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test:smoke": "node scripts/smoke.js"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  }
+}

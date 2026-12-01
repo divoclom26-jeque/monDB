@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';" />
+  <title>LiteCore Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top VS Code Titlebar -->
+    <header class="titlebar">
+      <div class="title-left">
+        <strong>LiteCore Studio</strong>
+        <span class="menu-item" id="menu-open-dir">Open Data Dir</span>
+        <span class="menu-item" id="menu-checkpoint">Checkpoint</span>
+        <span class="menu-item" id="menu-metrics">Metrics</span>
+        <span class="menu-item" id="menu-audit">Audit</span>
+      </div>
+
+      <button class="palette-btn" id="open-palette">
+        <span id="title-workspace">LiteCore &mdash; initializing...</span>
+        <span>Ctrl+K</span>
+      </button>
+
+      <button class="run-btn" id="btn-run">&#9654; Run (Ctrl+Enter)</button>
+    </header>
+
+    <div class="workbench">
+      <!-- Activity Bar -->
+      <aside class="activity-bar">
+        <button class="act-btn active" data-view="results" title="Explorer & Results">
+          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"/></svg>
+        </button>
+        <button class="act-btn" id="act-search" title="Command Palette (Ctrl+K)">
+          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+        </button>
+        <button class="act-btn" data-view="pitr" title="PITR Restore">
+          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>
+        </button>
+        <button class="act-btn" data-view="metrics" title="Live Telemetry">
+          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M4 19h16M7 16V9M12 16V5M17 16v-4"/></svg>
+        </button>
+        <button class="act-btn" data-view="audit" title="Security & Audit Chain">
+          <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24"><path d="M12 3l7 4v5c0 5-3.5 8.5-7 9.5-3.5-1-7-4.5-7-9.5V7l7-4z"/></svg>
+        </button>
+      </aside>
+
+      <!-- Explorer Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-hdr">
+          <span>Explorer</span>
+          <button class="refresh-btn" id="btn-refresh-tree">Refresh</button>
+        </div>
+        <div class="sidebar-body">
+          <div class="tree-section">
+            <div class="tree-title">&#9662; WORKBENCH SCRIPTS</div>
+            <div id="script-tree"></div>
+          </div>
+          <div class="tree-section">
+            <div class="tree-title">&#9662; LIVE KEYS &amp; COLLECTIONS</div>
+            <div id="live-keys-tree"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Editor & Bottom Panel -->
+      <div class="editor-stack">
+        <div class="tab-bar" id="tab-bar"></div>
+        <div class="breadcrumb">
+          <span id="breadcrumb-text">litecore_data &rsaquo; scripts &rsaquo; 01_quickstart.sql</span>
+          <span>Ctrl+Enter: Execute &middot; Sidecar Auth: Active</span>
+        </div>
+
+        <div class="editor-wrap">
+          <div class="gutter" id="gutter">1</div>
+          <textarea class="code-area" id="code-editor" spellcheck="false"></textarea>
+        </div>
+
+        <div class="bottom-panel">
+          <div class="btm-tabs">
+            <div class="btm-tab-list">
+              <button class="btm-tab active" data-btm="results">Results</button>
+              <button class="btm-tab" data-btm="terminal">Sidecar Logs</button>
+              <button class="btm-tab" data-btm="metrics">Prometheus Metrics</button>
+              <button class="btm-tab" data-btm="pitr">PITR Restore</button>
+              <button class="btm-tab" data-btm="audit">Audit Chain</button>
+            </div>
+            <span id="exec-meta" style="font-family:var(--mono);font-size:11px;color:var(--fg-muted)">Ready</span>
+          </div>
+
+          <div class="btm-body">
+            <div id="panel-results"></div>
+            <div id="panel-terminal" class="hidden"></div>
+            <div id="panel-metrics" class="hidden"></div>
+            <div id="panel-pitr" class="hidden"></div>
+            <div id="panel-audit" class="hidden"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="status-group">
+        <span id="sb-conn">&#9679; Connecting...</span>
+        <span id="sb-pg">PGWire: --</span>
+        <span id="sb-enc">Mode: Local + RBAC</span>
+      </div>
+      <div class="status-group">
+        <span id="sb-cursor">Ln 1, Col 1</span>
+        <span>LiteCore SQL</span>
+        <span id="sb-pages">Pages: --</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Command Palette -->
+  <div class="modal-bg hidden" id="palette-modal">
+    <div class="palette-box">
+      <input class="palette-inp" id="palette-inp" placeholder="Type command or script..." />
+      <div class="palette-list" id="palette-list"></div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
