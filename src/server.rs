@@ -1,4 +1,4 @@
-//! Lightweight bounded-connection HTTP/1.1 API & Prometheus `/metrics` server.
+//! Lightweight bounded-connection HTTP/1.1 API, Prometheus `/metrics`, RBAC Auth & Audit endpoints.
 //! Zero external HTTP crate dependencies; enforces connection caps and socket timeouts.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::audit::AuditLog;
+use crate::clock::{Clock, SystemClock};
 use crate::collection::DocumentStore;
 use crate::doc::DocValue;
 use crate::engine::StorageEngine;
 use crate::error::Result;
+use crate::security::{Permission, SecurityManager};
 use crate::sql::{QueryResult, Session};
 
 pub struct ServerHandle {
@@ -35,7 +38,6 @@ impl ServerHandle {
 
     pub fn stop(mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // Nudge blocking accept() with a quick local connect.
         let _ = TcpStream::connect(self.local_addr);
         if let Some(j) = self.join.take() {
             let _ = j.join();
@@ -43,10 +45,36 @@ impl ServerHandle {
     }
 }
 
-/// Starts a bounded HTTP/1.1 server on `bind_addr`.
+/// Optional enterprise security + audit context attached to the HTTP server.
+pub struct HttpSecurityContext {
+    pub security: SecurityManager,
+    pub audit: AuditLog,
+    pub clock: Arc<dyn Clock>,
+}
+
+/// Starts a bounded open HTTP/1.1 server (no auth enforced; ideal for local dev/tests).
 pub fn start_http_server(
     bind_addr: &str,
     engine: Arc<Mutex<StorageEngine>>,
+    max_connections: usize,
+) -> Result<ServerHandle> {
+    start_http_with_security(bind_addr, engine, None, max_connections)
+}
+
+/// Starts a zero-trust HTTP/1.1 server enforcing Bearer Auth, RBAC, Tenant RLS, and Audit Logging.
+pub fn start_secure_http_server(
+    bind_addr: &str,
+    engine: Arc<Mutex<StorageEngine>>,
+    security: Arc<Mutex<HttpSecurityContext>>,
+    max_connections: usize,
+) -> Result<ServerHandle> {
+    start_http_with_security(bind_addr, engine, Some(security), max_connections)
+}
+
+fn start_http_with_security(
+    bind_addr: &str,
+    engine: Arc<Mutex<StorageEngine>>,
+    sec_ctx: Option<Arc<Mutex<HttpSecurityContext>>>,
     max_connections: usize,
 ) -> Result<ServerHandle> {
     let listener = TcpListener::bind(bind_addr)?;
@@ -75,21 +103,22 @@ pub fn start_http_server(
             active.fetch_add(1, Ordering::SeqCst);
             let eng = engine.clone();
             let act = active.clone();
+            let sec = sec_ctx.clone();
             thread::spawn(move || {
-                let _ = handle_http_conn(stream, eng);
+                let _ = handle_http_conn(stream, eng, sec);
                 act.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });
 
-    Ok(ServerHandle {
-        local_addr,
-        shutdown,
-        join: Some(join),
-    })
+    Ok(ServerHandle::new(local_addr, shutdown, join))
 }
 
-fn handle_http_conn(mut stream: TcpStream, engine: Arc<Mutex<StorageEngine>>) -> std::io::Result<()> {
+fn handle_http_conn(
+    mut stream: TcpStream,
+    engine: Arc<Mutex<StorageEngine>>,
+    sec_ctx: Option<Arc<Mutex<HttpSecurityContext>>>,
+) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
 
@@ -106,14 +135,21 @@ fn handle_http_conn(mut stream: TcpStream, engine: Arc<Mutex<StorageEngine>>) ->
     let target = parts[1];
 
     let mut content_len = 0usize;
+    let mut bearer_token: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0).min(1024 * 1024);
+            } else if key.eq_ignore_ascii_case("authorization") {
+                let val = v.trim();
+                if let Some(tok) = val.strip_prefix("Bearer ").or_else(|| val.strip_prefix("bearer ")) {
+                    bearer_token = Some(tok.trim().to_string());
+                }
             }
         }
     }
@@ -124,8 +160,108 @@ fn handle_http_conn(mut stream: TcpStream, engine: Arc<Mutex<StorageEngine>>) ->
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    // Enforce authentication, RBAC, Tenant RLS, and audit logging when security context is enabled.
+    let actor_label = if let Some(ref sec_arc) = sec_ctx {
+        if method == "GET" && path == "/health" {
+            "anonymous".to_string()
+        } else {
+            let (required_perm, resource_opt) = required_permission(method, path);
+            let mut sec = sec_arc.lock().expect("security mutex poisoned");
+            let clock = sec.clock.clone();
+
+            let Some(ref tok) = bearer_token else {
+                let _ = sec.audit.record(clock.as_ref(), "anonymous", "AUTH", path, "MISSING_TOKEN");
+                return write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    br#"{"error":"missing bearer token"}"#,
+                );
+            };
+            let Some(principal) = sec.security.authenticate(tok) else {
+                let _ = sec.audit.record(clock.as_ref(), "unknown", "AUTH", path, "INVALID_TOKEN");
+                return write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    br#"{"error":"invalid token"}"#,
+                );
+            };
+            if !sec.security.authorize(&principal, required_perm, resource_opt.as_deref()) {
+                let _ = sec.audit.record(
+                    clock.as_ref(),
+                    &principal.id,
+                    method,
+                    path,
+                    "FORBIDDEN",
+                );
+                return write_http_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "application/json",
+                    br#"{"error":"insufficient permissions or tenant mismatch"}"#,
+                );
+            }
+
+            if method == "GET" && path == "/audit" {
+                let _ = sec.audit.record(clock.as_ref(), &principal.id, "AUDIT_READ", "/audit", "OK");
+                return write_http_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    sec.audit.export_json().as_bytes(),
+                );
+            }
+            if method == "GET" && path == "/audit/verify" {
+                let valid = sec.audit.verify_chain();
+                let count = sec.audit.entries().len();
+                let payload = format!("{{\"valid\":{valid},\"entries\":{count}}}");
+                return write_http_response(&mut stream, 200, "OK", "application/json", payload.as_bytes());
+            }
+
+            let _ = sec.audit.record(clock.as_ref(), &principal.id, method, path, "ALLOWED");
+            principal.id
+        }
+    } else {
+        "local".to_string()
+    };
+    let _ = actor_label;
+
     let (status, reason, ctype, resp_body) = route_request(method, path, query, &body, &engine);
     write_http_response(&mut stream, status, reason, ctype, &resp_body)
+}
+
+fn required_permission(method: &str, path: &str) -> (Permission, Option<String>) {
+    if path == "/metrics" {
+        return (Permission::ViewMetrics, None);
+    }
+    if path == "/audit" || path == "/audit/verify" {
+        return (Permission::ViewAudit, None);
+    }
+    if let Some(key) = path.strip_prefix("/kv/") {
+        let perm = match method {
+            "GET" => Permission::Read,
+            _ => Permission::Write,
+        };
+        return (perm, Some(key.to_string()));
+    }
+    if let Some(rest) = path.strip_prefix("/doc/") {
+        let col = rest.split_once('/').map_or(rest, |(c, _)| c);
+        let perm = match method {
+            "GET" => Permission::Read,
+            _ => Permission::Write,
+        };
+        return (perm, Some(col.to_string()));
+    }
+    if path == "/sql" {
+        return (Permission::Write, None);
+    }
+    (Permission::Read, None)
 }
 
 fn route_request(
@@ -223,6 +359,16 @@ fn route_request(
             }
         }
         _ => (404, "Not Found", "application/json", b"{\"error\":\"route not found\"}".to_vec()),
+    }
+}
+
+impl HttpSecurityContext {
+    pub fn new(security: SecurityManager, audit: AuditLog) -> Self {
+        Self {
+            security,
+            audit,
+            clock: Arc::new(SystemClock),
+        }
     }
 }
 

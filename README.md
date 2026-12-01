@@ -1,39 +1,45 @@
 # LiteCore (`monDB`)
 
-Ultra-lightweight, zero-dependency Rust database engine built with deterministic simulation testing, 4KB CRC32C-verified pages, bounded buffer pool memory, 64-bit MVCC, diff-only secondary indexes, HTTP/1.1 API, and PostgreSQL Wire Protocol v3 (`pgwire`).
+Ultra-lightweight, zero-dependency Enterprise Rust Database Engine built with deterministic simulation testing, 4KB CRC32C-verified pages, bounded buffer pool memory, 64-bit MVCC, diff-only secondary indexes, HTTP/1.1 API, PostgreSQL Wire Protocol v3 (`pgwire`), S3/object-storage PITR, embedded Raft HA, and enterprise security hardening.
 
-## Implemented Features (Phases 1–4)
+## Implemented Architecture (Phases 1–6)
 
-- **4KB Slotted & B+ Tree Pages + CRC32C Checksums** (`src/page.rs`, `src/checksum.rs`, `src/btree.rs`)
-  - Hardware-friendly 4096-byte page layout with Castagnoli CRC32C bit-rot detection on every read/flush.
-  - Disk-backed B+ Tree supporting multi-level splits and linked-leaf range scans (`scan`, `tx_scan`).
-- **Bounded Buffer Pool** (`src/buffer_pool.rs`)
-  - Static frame capacity enforced by `max_buffer_bytes` with Clock-Sweep eviction and incremental fuzzy checkpointing (`checkpoint_incremental`).
+- **Deterministic Storage Core** (`src/page.rs`, `src/checksum.rs`, `src/btree.rs`, `src/buffer_pool.rs`)
+  - 4KB Slotted & B+ Tree pages with Castagnoli CRC32C bit-rot checks.
+  - Pre-allocated bounded-memory Buffer Pool with Clock-Sweep eviction and incremental fuzzy checkpointing.
 - **Group-Commit WAL & Crash Recovery** (`src/wal.rs`)
-  - Multi-operation atomic batching with single `fsync`, per-frame CRC32C verification, and crash-safe torn-tail truncation.
-- **64-bit MVCC + Ring-Buffered Undo Log** (`src/mvcc.rs`)
-  - Snapshot Isolation with First-Committer-Wins conflict detection (`SerializationConflict`), read-your-own-writes, and automatic ring-buffer slot reuse (no `VACUUM` storms).
-- **Deterministic Per-Key TTL** (`src/clock.rs`)
-  - `put_with_ttl` backed by a pluggable `Clock` trait (`SystemClock` / `SimulatedClock`) and WAL-persisted expiration timestamps.
-- **Binary Document Store & Diff-Only Secondary Indexes** (`src/doc.rs`, `src/collection.rs`)
-  - Varint-compressed `DocValue` binary codec with zero-dependency JSON conversion and sign-preserving numeric sort keys.
-  - Secondary indexes (`create_index`, `query_eq`, `query_range`) that skip unchanged indexed fields on document updates.
-- **SQL/KV Query Engine, HTTP/1.1 Server & PostgreSQL `pgwire` v3** (`src/sql.rs`, `src/server.rs`, `src/pgwire.rs`)
-  - Transactional SQL/KV sessions (`BEGIN`, `COMMIT`, `ROLLBACK`, `PUT`, `GET`, `DEL`, `SCAN`, `CREATE INDEX`, `INSERT INTO`, `SELECT ... WHERE ... LIMIT`, `DELETE FROM`, `CHECKPOINT`).
-  - Bounded-connection HTTP/1.1 server (`/health`, `/metrics`, `/kv/*`, `/doc/*`, `/sql`) and `psql`-compatible PostgreSQL Wire Protocol v3 listener.
-- **Deterministic Simulation Testing (DST) & Prometheus Metrics** (`src/dst.rs`, `src/metrics.rs`)
-  - Fault-injecting `SimulatedStorage` verified across multi-seed runs + live `/metrics` Prometheus exposition.
-
+  - Atomic multi-op WAL batching with single `fsync`, commit timestamps, TTL preservation, and torn-tail truncation.
+- **64-bit MVCC + Ring-Buffered Undo Log + Deterministic TTL** (`src/mvcc.rs`, `src/clock.rs`)
+  - Snapshot Isolation with First-Committer-Wins conflict detection and automatic ring-slot reuse (no `VACUUM` storms).
+- **Compact Binary Document Store & Diff-Only Indexes** (`src/doc.rs`, `src/collection.rs`)
+  - Varint-compressed `DocValue` codec with JSON bridge and secondary indexes that skip unchanged fields.
+- **SQL/KV Engine, HTTP/1.1 API & PostgreSQL `pgwire` v3** (`src/sql.rs`, `src/server.rs`, `src/pgwire.rs`)
+  - Transactional SQL/KV sessions, bounded-connection HTTP API (`/health`, `/metrics`, `/kv/*`, `/doc/*`, `/sql`, `/audit`), and `psql`-compatible PGWire v3 listener.
 - **Object-Storage PITR & Embedded Raft HA** (`src/pitr.rs`, `src/raft.rs`)
-  - Continuous WAL segment streaming + CRC32C-verified base snapshots with exact-millisecond `restore_to_point_in_time`.
-  - Embedded Raft consensus state machine (majority quorum, §5.4.1/§5.4.2 safety, automatic failover) with TCP peer RPC transport.
+  - Continuous WAL streaming + CRC32C-verified base snapshots with exact-millisecond `restore_to_point_in_time`.
+  - Embedded Raft consensus state machine with TCP peer RPC transport and split-brain prevention.
+- **Enterprise Security Hardening** (`src/crypto.rs`, `src/encrypted_storage.rs`, `src/security.rs`, `src/audit.rs`)
+  - Constant-time pure-Rust **ChaCha20-Poly1305 AEAD** encryption-at-rest (`EncryptedDiskStorage`), BYOK KEK/DEK wrapping, and zero-downtime key rotation.
+  - Salted SHA-256 **RBAC** (`Admin`, `ReadWrite`, `ReadOnly`, `Auditor`), **Tenant Row-Level Security (RLS)**, and **SHA-256 hash-chained tamper-evident JSON audit log**.
+- **Deterministic Simulation Testing (DST) & Benchmarks** (`src/dst.rs`, `src/metrics.rs`, `Dockerfile`)
 
-## Build, Test & Run
+## Build, Test, Benchmark & Run
 
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo run --release -- --demo
-cargo run --release -- --data-dir ./litecore_data --backup-dir ./litecore_backup --http 127.0.0.1:8080 --pg 127.0.0.1:5432
-cargo run --release -- restore --backup-dir ./litecore_backup --target-time-ms 1700000000000 --data-dir ./litecore_restored
+cargo run --release -- --bench
+```
+
+### Run Enterprise Server (Encrypted Storage + RBAC + Audit + PITR)
+
+```bash
+cargo run --release -- \
+  --data-dir ./litecore_data \
+  --backup-dir ./litecore_backup \
+  --encrypt-key-hex 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff \
+  --admin-token my-secret-admin-token \
+  --http 127.0.0.1:8080 \
+  --pg 127.0.0.1:5432
 ```

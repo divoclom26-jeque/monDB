@@ -1,10 +1,12 @@
 use std::env;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use litecore::{
-    restore_to_point_in_time, run_dst_seed, start_http_server, start_pgwire_server, DiskStorage,
-    DstConfig, EngineConfig, LocalObjectStore, PitrShipper, StorageEngine, SystemClock,
+    restore_to_point_in_time, run_dst_seed, start_http_server, start_pgwire_server,
+    start_secure_http_server, AuditLog, AuthRole, DiskStorage, DstConfig, EncryptedDiskStorage,
+    EngineConfig, HttpSecurityContext, Keyring, LocalObjectStore, PitrShipper, SecurityManager,
+    SimulatedStorage, StorageBackend, StorageEngine, SystemClock, WalEntry,
 };
 
 fn main() -> litecore::Result<()> {
@@ -13,7 +15,9 @@ fn main() -> litecore::Result<()> {
     if args.iter().any(|a| a == "--demo") {
         return run_demo();
     }
-
+    if args.iter().any(|a| a == "--bench") {
+        return run_bench();
+    }
     if args.get(1).map(String::as_str) == Some("restore") {
         return run_restore(&args);
     }
@@ -29,9 +33,19 @@ fn main() -> litecore::Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(128);
 
-    let disk = Arc::new(DiskStorage::open(&data_dir)?);
+    // Optional ChaCha20-Poly1305 encryption-at-rest via 64-char hex key (or LITECORE_KEY_HEX env)
+    let key_hex = flag_value(&args, "--encrypt-key-hex")
+        .or_else(|| env::var("LITECORE_KEY_HEX").ok());
+
+    let storage: Arc<dyn StorageBackend> = if let Some(ref hex) = key_hex {
+        let key = parse_hex_32(hex)?;
+        Arc::new(EncryptedDiskStorage::open(&data_dir, Keyring::new(1, key))?)
+    } else {
+        Arc::new(DiskStorage::open(&data_dir)?)
+    };
+
     let engine = Arc::new(Mutex::new(StorageEngine::open(
-        disk,
+        storage,
         EngineConfig {
             max_buffer_bytes: max_buffer_mb * 1024 * 1024,
             undo_capacity_slots: 4096,
@@ -39,7 +53,6 @@ fn main() -> litecore::Result<()> {
         },
     )?));
 
-    // Optional continuous WAL shipping + base snapshot to local/S3-mounted object store.
     if let Some(ref bdir) = backup_dir {
         let store = Arc::new(LocalObjectStore::open(bdir)?);
         let mut shipper = PitrShipper::new(store)?;
@@ -55,25 +68,52 @@ fn main() -> litecore::Result<()> {
         });
     }
 
-    let http = start_http_server(&http_addr, engine.clone(), max_conns)?;
+    // Optional zero-trust RBAC + hash-chained Audit Log via --admin-token / LITECORE_ADMIN_TOKEN
+    let admin_token = flag_value(&args, "--admin-token")
+        .or_else(|| env::var("LITECORE_ADMIN_TOKEN").ok());
+
+    let http = if let Some(tok) = admin_token {
+        let mut sec = SecurityManager::new();
+        sec.register_token("admin", &tok, AuthRole::Admin, None);
+        let audit_path = format!("{data_dir}/audit.jsonl");
+        let audit = AuditLog::open_file(&audit_path)?;
+        let ctx = Arc::new(Mutex::new(HttpSecurityContext::new(sec, audit)));
+        start_secure_http_server(&http_addr, engine.clone(), ctx, max_conns)?
+    } else {
+        start_http_server(&http_addr, engine.clone(), max_conns)?
+    };
+
     let pg = start_pgwire_server(&pg_addr, engine.clone(), max_conns)?;
 
-    println!("LiteCore server running:");
-    println!("  Data dir : {data_dir}");
-    if let Some(bdir) = backup_dir {
-        println!("  PITR dir : {bdir} (continuous WAL streaming enabled)");
-    }
-    println!("  Memory   : {max_buffer_mb} MiB bounded buffer pool");
+    println!("LiteCore Enterprise server running:");
+    println!("  Data dir   : {data_dir}");
+    println!("  Encryption : {}", if key_hex.is_some() { "ChaCha20-Poly1305 AEAD ENABLED" } else { "disabled (dev mode)" });
+    println!("  Memory     : {max_buffer_mb} MiB bounded buffer pool");
     println!(
-        "  HTTP API : http://{} (/health, /metrics, /kv/*, /doc/*, /sql)",
+        "  HTTP API   : http://{} (/health, /metrics, /kv/*, /doc/*, /sql)",
         http.local_addr
     );
-    println!("  PGWire   : postgres://{} (psql compatible)", pg.local_addr);
-    println!("  Restore  : litecore restore --backup-dir <dir> --target-time-ms <epoch_ms> --data-dir <out>");
+    println!("  PGWire     : postgres://{} (psql compatible)", pg.local_addr);
 
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
+}
+
+fn parse_hex_32(hex: &str) -> litecore::Result<[u8; 32]> {
+    let s = hex.trim();
+    if s.len() != 64 {
+        return Err(litecore::DbError::FaultInjected(
+            "encryption key must be exactly 64 hex characters (256-bit)",
+        ));
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| {
+            litecore::DbError::FaultInjected("invalid hex digit in encryption key")
+        })?;
+    }
+    Ok(out)
 }
 
 fn run_restore(args: &[String]) -> litecore::Result<()> {
@@ -115,5 +155,63 @@ fn run_demo() -> litecore::Result<()> {
         crashes += rep.crashes_survived;
     }
     println!("LiteCore demo passed 5-seed DST ({crashes} abrupt crashes survived).");
+    Ok(())
+}
+
+fn run_bench() -> litecore::Result<()> {
+    let sim = Arc::new(SimulatedStorage::new(777));
+    let mut db = StorageEngine::open(
+        sim,
+        EngineConfig {
+            max_buffer_bytes: 8 * 1024 * 1024,
+            undo_capacity_slots: 4096,
+            auto_checkpoint_ops: None,
+        },
+    )?;
+
+    // Batch write benchmark (group commit: 50 ops/batch x 100 batches = 5,000 keys)
+    let mut write_lat_us = Vec::with_capacity(100);
+    let t0 = Instant::now();
+    for b in 0..100u32 {
+        let mut batch = Vec::with_capacity(50);
+        for i in 0..50u32 {
+            let k = format!("bench:{b:03}:{i:02}").into_bytes();
+            let v = vec![b'a'; 128];
+            batch.push(WalEntry::put(k, v));
+        }
+        let s = Instant::now();
+        db.write_batch(&batch)?;
+        write_lat_us.push(s.elapsed().as_micros() as u64);
+    }
+    let write_total = t0.elapsed();
+
+    // Point read benchmark (5,000 B+ Tree lookups)
+    let mut read_lat_us = Vec::with_capacity(5000);
+    let r0 = Instant::now();
+    for b in 0..100u32 {
+        for i in 0..50u32 {
+            let k = format!("bench:{b:03}:{i:02}").into_bytes();
+            let s = Instant::now();
+            let _ = db.get(&k)?;
+            read_lat_us.push(s.elapsed().as_micros() as u64);
+        }
+    }
+    let read_total = r0.elapsed();
+
+    write_lat_us.sort_unstable();
+    read_lat_us.sort_unstable();
+    println!("LiteCore Benchmark (5,000 keys, 4KB B+ Tree + MVCC + Group-Commit WAL):");
+    println!(
+        "  Batch Writes : {:.0} ops/sec | batch p50={}us p99={}us",
+        5000.0 / write_total.as_secs_f64(),
+        write_lat_us[write_lat_us.len() / 2],
+        write_lat_us[(write_lat_us.len() * 99) / 100]
+    );
+    println!(
+        "  Point Reads  : {:.0} ops/sec | lookup p50={}us p99={}us",
+        5000.0 / read_total.as_secs_f64(),
+        read_lat_us[read_lat_us.len() / 2],
+        read_lat_us[(read_lat_us.len() * 99) / 100]
+    );
     Ok(())
 }
